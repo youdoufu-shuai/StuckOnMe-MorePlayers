@@ -1,0 +1,8 @@
+dist/
+release/
+*.log
+*.obj
+*.o
+*.pdb
+*.lib
+*.exp

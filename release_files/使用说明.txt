@@ -1,0 +1,27 @@
+============================================================
+Stuck On Me - More Players Mod (多人人数上限突破 Mod) v1.0.0
+============================================================
+
+【功能简介】
+突破 Stuck On Me 原版 8 人联机上限，支持 8 ~ 32 人（默认 16 人）在线 Steam / 局域网联机与 Bot 测试。
+- 自动扩大 Steam 大厅与房间浏览器人数显示（如 10/16）
+- 超过 16 人时自动解除 UE5 引擎默认 16 人连接限制
+- 3D 圆桌、椅子、杯垫、饮品、卡牌板与毛毡人偶按人数自动等距扩容
+- 大厅玩家列表、结算账单与加 Bot 按钮同步扩展
+- 零外部依赖（无需 UE4SS），直接解压即可使用
+
+【安装方法（二选一）】
+方法 A（推荐）：关闭游戏后，双击运行「安装Mod.bat」，自动检测 Steam 游戏目录完成安装。
+方法 B（手动）：将 version.dll 和 StuckOnMeMorePlayers.ini 复制到：
+  <Steam库>\steamapps\common\Stuck On Me\StuckOnMe\Binaries\Win64\
+  （与 StuckOnMe-Win64-Shipping.exe 在同一文件夹）
+
+【修改人数】
+用记事本打开游戏目录下的 StuckOnMeMorePlayers.ini，修改 MaxPlayers=16（范围 8~32，推荐 12 或 16），保存后重启游戏生效。
+* 注意：房主和所有加入房间的好友都必须安装本 Mod，并设置相同的 MaxPlayers！
+
+【验证生效】
+启动游戏后，查看同目录生成的 StuckOnMeMorePlayers.log，看到 "0 failed" 即表示全部补丁生效。
+
+【卸载方法】
+双击运行「卸载Mod.bat」，或直接删除游戏 Binaries\Win64\ 目录下的 version.dll、StuckOnMeMorePlayers.ini、StuckOnMeMorePlayers.log 即可完全恢复原版。
