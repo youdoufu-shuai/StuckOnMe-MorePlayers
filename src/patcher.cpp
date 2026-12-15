@@ -12,7 +12,7 @@ namespace som_mod {
 
 namespace {
 
-constexpr const char* kModVersion = "1.1.0";
+constexpr const char* kModVersion = "1.2.0";
 constexpr int kMinPlayers = 8;
 constexpr int kMaxPlayersHardCap = 32;
 constexpr int kDefaultMaxPlayers = 16;
@@ -655,6 +655,50 @@ bool ExpandHudSeatBubbles(const SectionRange& textSec, uint8_t* basePtr, int max
     return ok;
 }
 
+wchar_t g_menuBadgeFmt[128] = {};
+
+void ApplyMenuStatusBadge(const SectionRange& textSec, uint8_t* basePtr, int maxPlayers, int failedCount, int& appliedCount) {
+    // Main menu bottom-right version line:
+    //   call IsDemoBuild; test al, al; lea rcx, L"v{0} · {1} · Demo"; lea rdx, L"v{0} · {1}"; cmovne rdx, rcx
+    // Overwrite the 18 bytes [match+7..match+24] with: mov rdx, &g_menuBadgeFmt[0] (10 bytes) + 8 NOPs.
+    constexpr const char* kMenuFooterPat =
+        "E8 ?? ?? ?? ?? 84 C0 48 8D 0D ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 48 0F 45 D1 "
+        "48 8D 4D 90 E8 ?? ?? ?? ?? 48 8B D0 48 8D 4D 80 41 B0 01";
+    int hits = 0;
+    uint8_t* match = FindUniquePattern(textSec, kMenuFooterPat, &hits);
+    if (!match) {
+        LogLine("[WARN] MenuStatusBadge: main menu footer pattern not found (hits=%d); skipping.", hits);
+        return;
+    }
+
+    if (failedCount == 0) {
+        // L"v{0} · {1} · [多人Mod v1.2.0 已生效 | 上限%d人]"
+        swprintf(g_menuBadgeFmt, 128,
+                 L"v{0} \u00B7 {1} \u00B7 [\u591A\u4EBA" L"Mod v1.2.0 \u5DF2\u751F\u6548 | \u4E0A\u9650%d\u4EBA]",
+                 maxPlayers);
+    } else {
+        // L"v{0} · {1} · [多人Mod v1.2.0 部分补丁失败]"
+        swprintf(g_menuBadgeFmt, 128,
+                 L"v{0} \u00B7 {1} \u00B7 [\u591A\u4EBA" L"Mod v1.2.0 \u90E8\u5206\u8865\u4E01\u5931\u8D25]");
+    }
+
+    uint8_t patchBytes[18] = {
+        0x48, 0xBA, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+    uint64_t strPtr = reinterpret_cast<uint64_t>(g_menuBadgeFmt);
+    memcpy(patchBytes + 2, &strPtr, sizeof(strPtr));
+
+    uint8_t* patchAddr = match + 7;
+    bool ok = WriteProtectedBytes(patchAddr, patchBytes, sizeof(patchBytes));
+    LogLine("[%s] MenuStatusBadge (Main menu loaded indicator) @ RVA 0x%llX",
+            ok ? "OK" : "FAIL",
+            static_cast<unsigned long long>(patchAddr - basePtr));
+    if (ok) {
+        appliedCount += 1;
+    }
+}
+
 void ApplySeatSpacingScaleIfConfigured(uint8_t* setNumSeatsMatch, float scale) {
     if (fabsf(scale - 1.0f) < 0.001f || !setNumSeatsMatch) {
         return;
@@ -804,6 +848,7 @@ void ApplyPatches(HMODULE selfModule) {
     if (cfg.maxPlayers > kMinPlayers) {
         ExpandHudSeatBubbles(textSec, basePtr, cfg.maxPlayers, appliedCount);
     }
+    ApplyMenuStatusBadge(textSec, basePtr, cfg.maxPlayers, failedCount, appliedCount);
 
     LogLine("Summary: %d applied, %d skipped, %d failed.", appliedCount, skippedCount, failedCount);
     LogLine("============================================================");

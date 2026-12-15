@@ -1,5 +1,5 @@
 ============================================================
-Stuck On Me - More Players Mod (多人人数上限突破 Mod) v1.1.0
+Stuck On Me - More Players Mod (多人人数上限突破 Mod) v1.2.0
 ============================================================
 
 【功能简介】
@@ -9,6 +9,7 @@ Stuck On Me - More Players Mod (多人人数上限突破 Mod) v1.1.0
 - 3D 圆桌、椅子、杯垫、饮品、卡牌板与毛毡人偶按人数自动等距扩容
 - 完整扩容 9~32 号座位的头顶名字牌、语音图标、打字气泡、表情气泡与状态标记
 - 大厅玩家列表、结算账单与加 Bot 按钮同步扩展
+- 游戏内生效提示：启动游戏后主界面右下角直接显示 [多人Mod v1.2.0 已生效 | 上限16人]
 - 零外部依赖（无需 UE4SS），直接解压即可使用
 
 【安装方法（二选一）】
@@ -19,10 +20,11 @@ Stuck On Me - More Players Mod (多人人数上限突破 Mod) v1.1.0
 
 【修改人数】
 用记事本打开游戏目录下的 StuckOnMeMorePlayers.ini，修改 MaxPlayers=16（范围 8~32，推荐 12 或 16），保存后重启游戏生效。
-* 重要：房主和所有加入房间的好友都必须安装 v1.1.0，并设置相同的 MaxPlayers；且必须由装了 Mod 的房主重启游戏后【重新开房】（旧的/未装 Mod 房主的 8 人房会被 Steam 直接拒绝第 9 人加入）。
+* 重要：房主和所有加入房间的好友都必须安装 v1.2.0，并设置相同的 MaxPlayers；且必须由装了 Mod 的房主重启游戏后【重新开房】（旧的/未装 Mod 房主的 8 人房会被 Steam 直接拒绝第 9 人加入）。
 
 【验证生效】
-启动游戏后，查看同目录生成的 StuckOnMeMorePlayers.log，看到 "Summary: 17 applied, 0 skipped, 0 failed." 即表示全部补丁（含第 9+ 人进房防拦截与头顶显示扩容）全部生效。
+1. 启动游戏后，主界面右下角状态栏出现「[多人Mod v1.2.0 已生效 | 上限16人]」即表示安装成功！
+2. 也可查看同目录生成的 StuckOnMeMorePlayers.log，看到 "Summary: 18 applied, 0 skipped, 0 failed." 即表示全部补丁生效。
 
 【卸载方法】
 双击运行「卸载Mod.bat」，或直接删除游戏 Binaries\Win64\ 目录下的 version.dll、StuckOnMeMorePlayers.ini、StuckOnMeMorePlayers.log 即可完全恢复原版。
