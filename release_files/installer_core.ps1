@@ -64,7 +64,7 @@ function Resolve-ManualDir([string]$inputDir) {
 
 Write-Host "============================================================" -ForegroundColor Cyan
 if ($Action -eq "install") {
-    Write-Host "   Stuck On Me - More Players Mod v1.2.0 一键安装程序" -ForegroundColor Cyan
+    Write-Host "   Stuck On Me - More Players Mod v1.3.0 一键安装程序" -ForegroundColor Cyan
 } else {
     Write-Host "   Stuck On Me - More Players Mod 一键卸载程序" -ForegroundColor Cyan
 }
@@ -128,11 +128,11 @@ if ($Action -eq "install") {
 
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Green
-    Write-Host "  安装成功！(More Players Mod v1.2.0)" -ForegroundColor Green
+    Write-Host "  安装成功！(More Players Mod v1.3.0)" -ForegroundColor Green
     Write-Host ""
     Write-Host "  【如何确认已生效】" -ForegroundColor White
     Write-Host "  从 Steam 启动 Stuck On Me，在主界面右下角看到：" -ForegroundColor White
-    Write-Host "    [多人Mod v1.2.0 已生效 | 上限16人]" -ForegroundColor Yellow
+    Write-Host "    [多人Mod v1.3.0 已生效 | 上限16人]" -ForegroundColor Yellow
     Write-Host "  即表示安装成功！" -ForegroundColor White
     Write-Host ""
     Write-Host "  【联机须知】" -ForegroundColor White

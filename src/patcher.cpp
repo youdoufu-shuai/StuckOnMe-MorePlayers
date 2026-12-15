@@ -12,18 +12,13 @@ namespace som_mod {
 
 namespace {
 
-constexpr const char* kModVersion = "1.2.0";
+constexpr const char* kModVersion = "1.3.0";
 constexpr int kMinPlayers = 8;
 constexpr int kMaxPlayersHardCap = 32;
 constexpr int kDefaultMaxPlayers = 16;
 
-constexpr uint32_t kOrigHudSize = 0x0EB0;
-constexpr uint32_t kOrigSeatBubblesOffset = 0x0998;
 constexpr uint32_t kSeatBubbleStride = 0x78;
 constexpr int kExpandedSeatCount = 32;
-constexpr uint32_t kNewSeatBubblesOffset = 0x0EC0;
-constexpr uint32_t kSeatBubblesDelta = kNewSeatBubblesOffset - kOrigSeatBubblesOffset; // +0x528
-constexpr uint32_t kNewHudSize = kNewSeatBubblesOffset + kExpandedSeatCount * kSeatBubbleStride; // 0x1DC0
 
 struct Config {
     bool enabled = true;
@@ -351,8 +346,8 @@ constexpr PatchSpec kPatches[] = {
     // 10. SOMHUDBand: Lobby player list row count (dynamic TArray lookup)
     {
         "SOMHUDBand (Lobby player list row count)",
-        "41 BD FF FF FF FF FF C0 49 BF 00 00 00 00 00 00 43 40 89 44 24 78 83 F8 08 0F 8C",
-        24, PatchKind::Imm8, false
+        "FF C0 89 44 24 ?? 49 BF 00 00 00 00 00 00 43 40 83 F8 08 0F 8C",
+        18, PatchKind::Imm8, false
     },
     // 11. SOMHUD: Round/Game Over Bill scoreboard row count (dynamic TArray lookup)
     {
@@ -363,8 +358,8 @@ constexpr PatchSpec kPatches[] = {
     // 12. SOMHUD: WatchingFull status text (Seated.Num() >= 8)
     {
         "SOMHUD (WatchingFull spectator check)",
-        "49 8B CE E8 ?? ?? ?? ?? BE 00 01 00 00 83 78 08 08 7C 07 BF 01 00 00 00 EB 02 33 FF",
-        16, PatchKind::Imm8, false
+        "48 8D 55 07 48 8B CE E8 ?? ?? ?? ?? 41 BE 00 01 00 00 83 78 08 08 7C 05 41 B7 01 EB 03 45 32 FF",
+        21, PatchKind::Imm8, false
     },
     // 13. SOMHUD: AddBot button enabled (Seated.Num() < 8)
     {
@@ -399,6 +394,7 @@ using FTextDefaultCtorFn = void* (*)(void*);
 ASOMHUDCtorFn g_origASOMHUDCtor = nullptr;
 ASOMHUDScalarDtorFn g_origASOMHUDScalarDtor = nullptr;
 FTextDefaultCtorFn g_ftextDefaultCtor = nullptr;
+uint32_t g_newSeatBubblesOffset = 0;
 
 void Hooked_ASOMHUD_InternalCtor(void* objectInitializer) {
     if (!objectInitializer) return;
@@ -406,7 +402,7 @@ void Hooked_ASOMHUD_InternalCtor(void* objectInitializer) {
     if (!obj) return;
     g_origASOMHUDCtor(obj);
 
-    auto* base = reinterpret_cast<uint8_t*>(obj) + kNewSeatBubblesOffset;
+    auto* base = reinterpret_cast<uint8_t*>(obj) + g_newSeatBubblesOffset;
     memset(base, 0, static_cast<size_t>(kExpandedSeatCount) * kSeatBubbleStride);
     for (int i = 0; i < kExpandedSeatCount; ++i) {
         uint8_t* slot = base + static_cast<size_t>(i) * kSeatBubbleStride;
@@ -419,7 +415,7 @@ void Hooked_ASOMHUD_InternalCtor(void* objectInitializer) {
 
 void* Hooked_ASOMHUD_ScalarDtor(void* self, uint32_t flags) {
     if (self) {
-        auto* base = reinterpret_cast<uint8_t*>(self) + kNewSeatBubblesOffset;
+        auto* base = reinterpret_cast<uint8_t*>(self) + g_newSeatBubblesOffset;
         constexpr size_t kFTextOffsets[4] = { 0x00, 0x38, 0x50, 0x60 };
         for (int i = 0; i < kExpandedSeatCount; ++i) {
             uint8_t* slot = base + static_cast<size_t>(i) * kSeatBubbleStride;
@@ -439,24 +435,83 @@ void* Hooked_ASOMHUD_ScalarDtor(void* self, uint32_t flags) {
     return g_origASOMHUDScalarDtor(self, flags);
 }
 
-bool ExpandHudSeatBubbles(const SectionRange& textSec, uint8_t* basePtr, int maxPlayers, int& appliedCount) {
-    // 1. Locate ASOMHUD::GetPrivateStaticClass registration (sizeof = 0x0EB0, InternalCtorThunk)
+uint8_t* FindASOMHUDStaticClassSite(const SectionRange& textSec, const SectionRange& rdataSec, int* outCount) {
     constexpr const char* kStaticClassPat =
         "48 8D 05 ?? ?? ?? ?? 49 89 43 D0 48 8D 05 ?? ?? ?? ?? 49 89 43 C8 "
         "49 C7 43 C0 00 00 00 00 C7 44 24 30 0C 00 00 10 C7 44 24 28 08 00 00 00 "
-        "C7 44 24 20 B0 0E 00 00 E8";
+        "C7 44 24 20 ?? ?? 00 00 E8";
+    CompiledPattern pat;
+    if (!ParsePattern(kStaticClassPat, pat) || textSec.size < pat.len) {
+        if (outCount) *outCount = 0;
+        return nullptr;
+    }
+
+    constexpr uint8_t kSomHudUtf16[14] = { 'S',0,'O',0,'M',0,'H',0,'U',0,'D',0,0,0 };
+    uint8_t* rdataStart = rdataSec.start;
+    uint8_t* rdataEnd = rdataSec.start + rdataSec.size;
+
+    uint8_t* found = nullptr;
+    int count = 0;
+    const size_t limit = textSec.size - pat.len;
+    size_t pos = 0;
+
+    while (pos <= limit) {
+        const uint8_t* hit = static_cast<const uint8_t*>(
+            memchr(textSec.start + pos, pat.bytes[0], (limit - pos) + 1));
+        if (!hit) break;
+
+        const size_t candidate = static_cast<size_t>(hit - textSec.start);
+        bool match = true;
+        for (size_t j = 0; j < pat.len; ++j) {
+            if (pat.mask[j] && textSec.start[candidate + j] != pat.bytes[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match && candidate >= 0x40) {
+            // Verify preceding 0x40 bytes contain `lea rdx, L"SOMHUD"` (48 8D 15 disp32)
+            uint8_t* p = textSec.start + candidate;
+            bool isSomHud = false;
+            for (int back = 7; back <= 0x40; ++back) {
+                uint8_t* q = p - back;
+                if (q[0] == 0x48 && q[1] == 0x8D && q[2] == 0x15) {
+                    int32_t disp = 0;
+                    memcpy(&disp, q + 3, sizeof(disp));
+                    uint8_t* target = q + 7 + disp;
+                    if (target >= rdataStart && target + sizeof(kSomHudUtf16) <= rdataEnd &&
+                        memcmp(target, kSomHudUtf16, sizeof(kSomHudUtf16)) == 0) {
+                        isSomHud = true;
+                        break;
+                    }
+                }
+            }
+            if (isSomHud) {
+                found = p;
+                ++count;
+                if (count > 1) break;
+            }
+        }
+        pos = candidate + 1;
+    }
+
+    if (outCount) *outCount = count;
+    return (count == 1) ? found : nullptr;
+}
+
+bool ExpandHudSeatBubbles(const SectionRange& textSec, const SectionRange& rdataSec, uint8_t* basePtr, int maxPlayers, int& appliedCount) {
+    // 1. Dynamically locate ASOMHUD::GetPrivateStaticClass (adapts automatically to future sizeof(ASOMHUD) changes!)
     int hits = 0;
-    uint8_t* scMatch = FindUniquePattern(textSec, kStaticClassPat, &hits);
+    uint8_t* scMatch = FindASOMHUDStaticClassSite(textSec, rdataSec, &hits);
     if (!scMatch) {
         LogLine("[WARN] ExpandHudSeatBubbles: ASOMHUD::GetPrivateStaticClass not found (hits=%d); skipping bubble expansion.", hits);
         return false;
     }
 
     uint8_t* sizeofAddr1 = scMatch + 50;
-    uint32_t origSz1 = 0;
-    memcpy(&origSz1, sizeofAddr1, sizeof(origSz1));
-    if (origSz1 != kOrigHudSize) {
-        LogLine("[WARN] ExpandHudSeatBubbles: unexpected sizeof1 0x%X; skipping.", origSz1);
+    uint32_t origHudSize = 0;
+    memcpy(&origHudSize, sizeofAddr1, sizeof(origHudSize));
+    if (origHudSize < 0x0A00 || origHudSize > 0x4000) {
+        LogLine("[WARN] ExpandHudSeatBubbles: unexpected origHudSize 0x%X; skipping.", origHudSize);
         return false;
     }
 
@@ -495,40 +550,48 @@ bool ExpandHudSeatBubbles(const SectionRange& textSec, uint8_t* basePtr, int max
     auto* scalarDtorAddr = reinterpret_cast<uint8_t*>(hudVtable[0]);
     uint8_t* sizeofAddr2 = nullptr;
     for (size_t i = 0; i + 5 <= 0x50; ++i) {
-        if (scalarDtorAddr[i] == 0xBA && scalarDtorAddr[i + 1] == 0xB0 &&
-            scalarDtorAddr[i + 2] == 0x0E && scalarDtorAddr[i + 3] == 0x00 &&
-            scalarDtorAddr[i + 4] == 0x00) {
-            sizeofAddr2 = scalarDtorAddr + i + 1;
-            break;
+        if (scalarDtorAddr[i] == 0xBA) {
+            uint32_t imm = 0;
+            memcpy(&imm, scalarDtorAddr + i + 1, sizeof(imm));
+            if (imm == origHudSize) {
+                sizeofAddr2 = scalarDtorAddr + i + 1;
+                break;
+            }
         }
     }
     if (!sizeofAddr2) {
-        LogLine("[WARN] ExpandHudSeatBubbles: could not locate sizeof in ASOMHUD ScalarDtor; skipping.");
+        LogLine("[WARN] ExpandHudSeatBubbles: could not locate sizeof 0x%X in ASOMHUD ScalarDtor; skipping.", origHudSize);
         return false;
     }
 
-    // 3. Locate FText::FText() call inside ASOMHUD::ctor right after lea rbx, [rdi + 0x998]
+    // 3. Dynamically locate FText::FText() call and original SeatBubbles base offset inside ASOMHUD::ctor
     uint8_t* ftextCtorAddr = nullptr;
-    for (size_t i = 0x400; i + 7 <= 0x700; ++i) {
-        if (ctorAddr[i] == 0x48 && ctorAddr[i + 1] == 0x8D && ctorAddr[i + 2] == 0x9F &&
-            ctorAddr[i + 3] == 0x98 && ctorAddr[i + 4] == 0x09 &&
-            ctorAddr[i + 5] == 0x00 && ctorAddr[i + 6] == 0x00) {
-            for (size_t j = i + 7; j + 8 <= i + 0xE0; ++j) {
-                if (ctorAddr[j] == 0xE8 && ctorAddr[j + 5] == 0x0F &&
-                    ctorAddr[j + 6] == 0x10 && ctorAddr[j + 7] == 0x05) {
-                    int32_t ftRel = 0;
-                    memcpy(&ftRel, ctorAddr + j + 1, sizeof(ftRel));
-                    ftextCtorAddr = ctorAddr + j + 5 + ftRel;
+    uint32_t origSeatBubblesOffset = 0;
+    for (size_t i = 0x380; i + 8 <= 0x700; ++i) {
+        if (ctorAddr[i] == 0xE8 && ctorAddr[i + 5] == 0x0F &&
+            ctorAddr[i + 6] == 0x10 && ctorAddr[i + 7] == 0x05) {
+            int32_t ftRel = 0;
+            memcpy(&ftRel, ctorAddr + i + 1, sizeof(ftRel));
+            ftextCtorAddr = ctorAddr + i + 5 + ftRel;
+            for (size_t back = 7; back <= 0xD0 && back <= i; ++back) {
+                size_t j = i - back;
+                if (ctorAddr[j] == 0x48 && ctorAddr[j + 1] == 0x8D && ctorAddr[j + 2] == 0x9F) {
+                    memcpy(&origSeatBubblesOffset, ctorAddr + j + 3, sizeof(origSeatBubblesOffset));
                     break;
                 }
             }
             break;
         }
     }
-    if (!ftextCtorAddr) {
-        LogLine("[WARN] ExpandHudSeatBubbles: could not locate FText::FText(); skipping.");
+    if (!ftextCtorAddr || origSeatBubblesOffset < 0x0400 || origSeatBubblesOffset + 8 * kSeatBubbleStride > origHudSize) {
+        LogLine("[WARN] ExpandHudSeatBubbles: could not locate FText::FText() or SeatBubbles base (off=0x%X); skipping.",
+                origSeatBubblesOffset);
         return false;
     }
+
+    const uint32_t newSeatBubblesOffset = (origHudSize + 0x10u) & ~0xFu;
+    const uint32_t seatBubblesDelta = newSeatBubblesOffset - origSeatBubblesOffset;
+    const uint32_t newHudSize = newSeatBubblesOffset + static_cast<uint32_t>(kExpandedSeatCount) * kSeatBubbleStride;
 
     // 4. Find all 6 SeatBubbles loop/cap/reset AOBs atomically before patching anything
     uint8_t* loop2Match = FindUniquePattern(textSec,
@@ -536,7 +599,7 @@ bool ExpandHudSeatBubbles(const SectionRange& textSec, uint8_t* basePtr, int max
     uint8_t* loop3Match = FindUniquePattern(textSec,
         "8B 44 24 34 FF C0 89 44 24 34 83 F8 08 0F 8C ?? ?? FF FF 48 8B 4D D0", &hits);
     uint8_t* resetMatch = FindUniquePattern(textSec,
-        "E8 ?? ?? ?? ?? 49 8D 97 98 09 00 00 48 89 45 00 4C 8D 82 C0 03 00 00 49 3B D0 74 1E 48 83 C2 48", &hits);
+        "E8 ?? ?? ?? ?? 49 8D 97 ?? ?? 00 00 48 89 45 00 4C 8D 82 C0 03 00 00 49 3B D0 74 1E 48 83 C2 48", &hits);
     uint8_t* projMatch = FindUniquePattern(textSec,
         "49 63 86 60 03 00 00 85 C0 0F 88 ?? ?? 00 00 83 F8 08 0F 8D ?? ?? 00 00", &hits);
     uint8_t* localCapMatch = FindUniquePattern(textSec,
@@ -551,7 +614,15 @@ bool ExpandHudSeatBubbles(const SectionRange& textSec, uint8_t* basePtr, int max
         return false;
     }
 
-    // 5. Collect all SeatBubbles disp32 sites (imul r64, r64, 0x78 followed within 115 bytes by disp32 in [0x998..0xA0F])
+    uint32_t resetBaseVal = 0;
+    memcpy(&resetBaseVal, resetMatch + 8, sizeof(resetBaseVal));
+    if (resetBaseVal != origSeatBubblesOffset) {
+        LogLine("[WARN] ExpandHudSeatBubbles: reset base 0x%X != ctor base 0x%X; skipping.",
+                resetBaseVal, origSeatBubblesOffset);
+        return false;
+    }
+
+    // 5. Collect all SeatBubbles disp32 sites (imul r64, r64, 0x78 followed within 115 bytes by disp32 in [base..base+0x77])
     uint8_t* textEnd = textSec.start + textSec.size;
     uint8_t* scanStart = (ctorAddr > textSec.start + 0x4000) ? (ctorAddr - 0x4000) : textSec.start;
     uint8_t* scanEnd = (ctorAddr + 0x80000 < textEnd) ? (ctorAddr + 0x80000) : textEnd;
@@ -571,7 +642,7 @@ bool ExpandHudSeatBubbles(const SectionRange& textSec, uint8_t* basePtr, int max
                 }
                 uint32_t val = 0;
                 memcpy(&val, q, sizeof(val));
-                if (val >= kOrigSeatBubblesOffset && val <= kOrigSeatBubblesOffset + kSeatBubbleStride - 1) {
+                if (val >= origSeatBubblesOffset && val <= origSeatBubblesOffset + kSeatBubbleStride - 1) {
                     uint8_t prev = *(q - 1);
                     if (prev != 0xE8 && prev != 0xE9 && q != resetBaseAddr) {
                         bool dup = false;
@@ -605,9 +676,8 @@ bool ExpandHudSeatBubbles(const SectionRange& textSec, uint8_t* basePtr, int max
     g_origASOMHUDCtor = reinterpret_cast<ASOMHUDCtorFn>(ctorAddr);
     g_origASOMHUDScalarDtor = reinterpret_cast<ASOMHUDScalarDtorFn>(scalarDtorAddr);
     g_ftextDefaultCtor = reinterpret_cast<FTextDefaultCtorFn>(ftextCtorAddr);
+    g_newSeatBubblesOffset = newSeatBubblesOffset;
 
-    uint32_t newHudSize = kNewHudSize;
-    uint32_t newBaseOff = kNewSeatBubblesOffset;
     uint32_t newSpanBytes = static_cast<uint32_t>(kExpandedSeatCount) * kSeatBubbleStride;
     uint8_t maxP8 = static_cast<uint8_t>(maxPlayers);
     uint8_t maxP8Minus1 = static_cast<uint8_t>(maxPlayers - 1);
@@ -627,11 +697,11 @@ bool ExpandHudSeatBubbles(const SectionRange& textSec, uint8_t* basePtr, int max
     for (int k = 0; k < dispCount; ++k) {
         uint32_t oldDisp = 0;
         memcpy(&oldDisp, dispSites[k], sizeof(oldDisp));
-        uint32_t newDisp = oldDisp + kSeatBubblesDelta;
+        uint32_t newDisp = oldDisp + seatBubblesDelta;
         ok &= WriteProtectedBytes(dispSites[k], &newDisp, sizeof(newDisp));
     }
 
-    ok &= WriteProtectedBytes(resetMatch + 8, &newBaseOff, sizeof(newBaseOff));
+    ok &= WriteProtectedBytes(resetMatch + 8, &newSeatBubblesOffset, sizeof(newSeatBubblesOffset));
     ok &= WriteProtectedBytes(resetMatch + 19, &newSpanBytes, sizeof(newSpanBytes));
     ok &= WriteProtectedBytes(loop2Match + 16, &maxP8, 1);
     ok &= WriteProtectedBytes(loop3Match + 12, &maxP8, 1);
@@ -642,8 +712,8 @@ bool ExpandHudSeatBubbles(const SectionRange& textSec, uint8_t* basePtr, int max
     LogLine("[%s] ASOMHUD::SeatBubbles[8 -> %d] expanded: sizeof 0x%X->0x%X, base 0x%X->0x%X, %d disp32 sites relocated, ctor@RVA 0x%llX, dtor@RVA 0x%llX, FText@RVA 0x%llX",
             ok ? "OK" : "FAIL",
             kExpandedSeatCount,
-            kOrigHudSize, kNewHudSize,
-            kOrigSeatBubblesOffset, kNewSeatBubblesOffset,
+            origHudSize, newHudSize,
+            origSeatBubblesOffset, newSeatBubblesOffset,
             dispCount,
             static_cast<unsigned long long>(ctorAddr - basePtr),
             static_cast<unsigned long long>(scalarDtorAddr - basePtr),
@@ -672,14 +742,14 @@ void ApplyMenuStatusBadge(const SectionRange& textSec, uint8_t* basePtr, int max
     }
 
     if (failedCount == 0) {
-        // L"v{0} · {1} · [多人Mod v1.2.0 已生效 | 上限%d人]"
+        // L"v{0} · {1} · [多人Mod v1.3.0 已生效 | 上限%d人]"
         swprintf(g_menuBadgeFmt, 128,
-                 L"v{0} \u00B7 {1} \u00B7 [\u591A\u4EBA" L"Mod v1.2.0 \u5DF2\u751F\u6548 | \u4E0A\u9650%d\u4EBA]",
+                 L"v{0} \u00B7 {1} \u00B7 [\u591A\u4EBA" L"Mod v1.3.0 \u5DF2\u751F\u6548 | \u4E0A\u9650%d\u4EBA]",
                  maxPlayers);
     } else {
-        // L"v{0} · {1} · [多人Mod v1.2.0 部分补丁失败]"
+        // L"v{0} · {1} · [多人Mod v1.3.0 部分补丁失败]"
         swprintf(g_menuBadgeFmt, 128,
-                 L"v{0} \u00B7 {1} \u00B7 [\u591A\u4EBA" L"Mod v1.2.0 \u90E8\u5206\u8865\u4E01\u5931\u8D25]");
+                 L"v{0} \u00B7 {1} \u00B7 [\u591A\u4EBA" L"Mod v1.3.0 \u90E8\u5206\u8865\u4E01\u5931\u8D25]");
     }
 
     uint8_t patchBytes[18] = {
@@ -764,8 +834,9 @@ void ApplyPatches(HMODULE selfModule) {
     }
 
     SectionRange textSec;
-    if (!FindPeSection(mainMod, ".text", textSec)) {
-        LogLine("[ERROR] Could not locate .text section in executable.");
+    SectionRange rdataSec;
+    if (!FindPeSection(mainMod, ".text", textSec) || !FindPeSection(mainMod, ".rdata", rdataSec)) {
+        LogLine("[ERROR] Could not locate .text/.rdata sections in executable.");
         CloseLog();
         return;
     }
@@ -846,7 +917,7 @@ void ApplyPatches(HMODULE selfModule) {
 
     ApplySeatSpacingScaleIfConfigured(setNumSeatsMatch, cfg.seatSpacingScale);
     if (cfg.maxPlayers > kMinPlayers) {
-        ExpandHudSeatBubbles(textSec, basePtr, cfg.maxPlayers, appliedCount);
+        ExpandHudSeatBubbles(textSec, rdataSec, basePtr, cfg.maxPlayers, appliedCount);
     }
     ApplyMenuStatusBadge(textSec, basePtr, cfg.maxPlayers, failedCount, appliedCount);
 
