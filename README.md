@@ -10,11 +10,11 @@
 
 ## 核心特性
 
-1. **Steam / 局域网大厅扩容**：修改 `USOMGameInstance::CreateTableSession` 的 `NumPublicConnections`，Steam 大厅与房间浏览器自动显示实际人数上限（如 `10/16`）；当人数超过 16 人时自动解除 UE5 `AGameSession::MaxPlayers = 16` 引擎默认连接限制。
-2. **动态座位分配与换座**：突破 `ASOMGameMode` 中的空位分配（`FindFreeSeat`）、桌位同步（`SyncSeats`）、换座校验（`Server_RequestSeat`）与 Bot 添加上限（`AddBots`）。
+1. **Steam / 局域网大厅扩容与引擎防拦截**：修改 `USOMGameInstance::CreateTableSession` 的 `NumPublicConnections`，Steam 大厅与房间浏览器自动显示实际人数上限（如 `10/16`）；同时始终解除 UE5 `AGameSession::ApproveLogin` (`AtCapacity`) 引擎连接拦截，确保第 9+ 位玩家进房不会被服务器拒绝。
+2. **动态座位分配、换座与断线重连**：突破 `ASOMGameMode` 中的空位分配（`FindFreeSeat`）、桌位同步（`SyncSeats`）、换座校验（`Server_RequestSeat`）、断线重连原座恢复（`Rejoin`）与 Bot 添加上限（`AddBots`）。
 3. **3D 餐桌与椅子自动缩放**：突破 `ASOMTable::SetNumSeats` 与 `ASOMDealIntro` 上限，复用游戏自带的参数化圆桌半径公式，自动扩大桌面并按圆周动态生成全部椅子、杯垫、饮品、毛毡人偶与胡桃木卡牌板；支持在配置中通过 `SeatSpacingScale` 微调座位弧距。
 4. **大厅列表与结算账单适配**：动态扩展大厅左侧玩家列表（`SOMHUDBand`）、回合/全局结算账单（`SOMHUD`）、旁观“满座”提示及添加 Bot 按钮状态。
-5. **安全内存保护**：保留了 `ASOMHUD` 内固定长度 `[8]` 结构体数组（屏幕空间悬浮气泡）的边界检查，避免 9+ 人时发生任何越界崩溃。
+5. **v1.1.0 全座位悬浮气泡扩容（8 → 32）**：动态扩容 `ASOMHUD` 对象大小（`0xEB0 -> 0x1DC0`）并安全重定位 `SeatBubbles[32]` 结构体数组与构造/析构钩子，第 9 ~ 32 位玩家同样拥有完整的头顶名字牌、语音说话图标、打字气泡、表情气泡、额头卡牌文字和「是/否」状态勾叉，且采用原子级校验（未来游戏更新如不匹配会自动安全回退，绝不崩溃）。
 
 ---
 
@@ -41,7 +41,7 @@ Enabled=1
 ; 最大玩家人数 (范围: 8 ~ 32，推荐 12 或 16)
 MaxPlayers=16
 
-; 当 MaxPlayers > 16 时，自动解除 UE5 引擎默认的 16 人连接上限
+; 自动解除 UE5 引擎层 AGameSession 人数上限拦截 (1=启用，强烈建议保持开启)
 BypassEngineCap=1
 
 ; 座位间距缩放 (默认 1.00，范围 0.60 ~ 1.40)
@@ -59,7 +59,7 @@ EnableLog=1
 ## 快速自测方法（单人即可验证）
 
 1. 正常从 Steam 启动 **Stuck On Me**。
-2. 查看 `StuckOnMe\Binaries\Win64\StuckOnMeMorePlayers.log`，确认显示 `14 applied, 1 skipped, 0 failed`（或 `MaxPlayers > 16` 时 `15 applied, 0 skipped, 0 failed`）。
+2. 查看 `StuckOnMe\Binaries\Win64\StuckOnMeMorePlayers.log`，确认显示 `Summary: 17 applied, 0 skipped, 0 failed.`。
 3. 在游戏中创建房间（或进入“与电脑玩家对战”），在大厅连续点击添加 Bot，即可看到人数突破 8 人并动态扩建圆桌与椅子。
 
 ---
@@ -67,7 +67,7 @@ EnableLog=1
 ## 已知说明与建议
 
 - **推荐人数**：卡牌板每轮共有 **24 张卡牌**，建议将人数控制在 **12 ~ 16 人**（最多不超过 24 人）以获得最佳房间空间和卡牌体验。
-- **9 号及之后座位的悬浮提示气泡**：游戏原版 HUD 内有一个固定容量为 8 的屏幕空间悬浮气泡缓存数组；为确保 100% 不崩溃，本 Mod 保留了该缓存的 8 人安全边界。第 9+ 位玩家的 3D 人偶、额头卡牌、桌面卡牌板、椅子、语音聊天、嘴部口型动画、大厅列表与结算账单均完整正常。
+- **房主必须建新房**：Steam 大厅人数上限是在**房主创建房间时**写入 Steam 服务器的。如果房主没装 Mod，或是在装 Mod 前建的 8 人房间，第 9 人进房会被 Steam 拦截并提示“无法加入该牌桌”。请确保房主安装 v1.1.0 并重启游戏后**重新开房**。
 - **卸载**：运行 `uninstall.ps1`，或直接删除游戏 `Binaries\Win64\` 下的 `version.dll`、`StuckOnMeMorePlayers.ini` 与 `StuckOnMeMorePlayers.log` 即可无痕恢复原版。
 
 ---

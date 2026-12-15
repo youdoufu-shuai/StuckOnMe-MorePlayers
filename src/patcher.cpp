@@ -12,10 +12,18 @@ namespace som_mod {
 
 namespace {
 
-constexpr const char* kModVersion = "1.0.0";
+constexpr const char* kModVersion = "1.1.0";
 constexpr int kMinPlayers = 8;
 constexpr int kMaxPlayersHardCap = 32;
 constexpr int kDefaultMaxPlayers = 16;
+
+constexpr uint32_t kOrigHudSize = 0x0EB0;
+constexpr uint32_t kOrigSeatBubblesOffset = 0x0998;
+constexpr uint32_t kSeatBubbleStride = 0x78;
+constexpr int kExpandedSeatCount = 32;
+constexpr uint32_t kNewSeatBubblesOffset = 0x0EC0;
+constexpr uint32_t kSeatBubblesDelta = kNewSeatBubblesOffset - kOrigSeatBubblesOffset; // +0x528
+constexpr uint32_t kNewHudSize = kNewSeatBubblesOffset + kExpandedSeatCount * kSeatBubbleStride; // 0x1DC0
 
 struct Config {
     bool enabled = true;
@@ -95,7 +103,7 @@ void WriteDefaultIniIfMissing(const wchar_t* iniPath) {
         "; 提示: 卡牌面板一轮共 24 张卡，建议不超过 24 人以保证每人额头牌不重复。\r\n"
         "MaxPlayers=16\r\n"
         "\r\n"
-        "; 当 MaxPlayers > 16 时，自动解除 UE5 引擎默认的 16 人连接上限 (1=启用)\r\n"
+        "; 自动解除 UE5 引擎层 AGameSession 人数上限拦截 (1=启用，强烈建议保持开启)\r\n"
         "BypassEngineCap=1\r\n"
         "\r\n"
         "; 座位间距缩放 (默认 1.0，范围 0.60 ~ 1.40)\r\n"
@@ -292,11 +300,11 @@ constexpr PatchSpec kPatches[] = {
         "48 8B 15 ?? ?? ?? ?? 4C 8D 05 ?? ?? ?? ?? 34 01 C7 45 08 08 00 00 00 41 B1 03 88 45 12",
         19, PatchKind::Imm32, true
     },
-    // 2. AGameSession::ApproveLogin: bypass UE default MaxPlayers=16 when MaxPlayers > 16
+    // 2. AGameSession::ApproveLogin: bypass UE5 AtCapacity() check (protects against DefaultGame.ini MaxPlayers=8 or 16)
     {
-        "AGameSession::ApproveLogin (UE5 16-player capacity bypass)",
+        "AGameSession::ApproveLogin (UE5 AtCapacity bypass)",
         "FF 90 68 07 00 00 48 8B 6C 24 70 84 C0 74 0C 48 8D 15 ?? ?? ?? ?? E9",
-        13, PatchKind::JeToJmp, false
+        13, PatchKind::JeToJmp, true
     },
     // 3. ASOMGameMode::FindFreeSeat: preferred seat check (cmp esi, 7; ja ...)
     {
@@ -376,7 +384,276 @@ constexpr PatchSpec kPatches[] = {
         "39 3A 7D 19 48 83 C1 08 E8 ?? ?? ?? ?? 85 C0 0F 9F C0 48 8B 5C 24 40 48 83 C4 30 5F C3 48 8B 09 48 8D 54 24 20 E8 ?? ?? ?? ?? 48 8B 4C 24 20 83 78 08 08 0F 9C C3",
         50, PatchKind::Imm8, false
     },
+    // 16. ASOMGameMode::Rejoin: saved seat index validation (cmp edx, 7; ja ...)
+    {
+        "ASOMGameMode::Rejoin (Saved seat restore upper bound)",
+        "8B 55 18 83 FA 07 0F 87 ?? ?? 00 00 8B 87 40 03 00 00 39 45 20 0F 85 ?? ?? 00 00 45 84 ED",
+        5, PatchKind::Imm8Minus1, false
+    },
 };
+
+using ASOMHUDCtorFn = void (*)(void*);
+using ASOMHUDScalarDtorFn = void* (*)(void*, uint32_t);
+using FTextDefaultCtorFn = void* (*)(void*);
+
+ASOMHUDCtorFn g_origASOMHUDCtor = nullptr;
+ASOMHUDScalarDtorFn g_origASOMHUDScalarDtor = nullptr;
+FTextDefaultCtorFn g_ftextDefaultCtor = nullptr;
+
+void Hooked_ASOMHUD_InternalCtor(void* objectInitializer) {
+    if (!objectInitializer) return;
+    void* obj = *reinterpret_cast<void**>(objectInitializer);
+    if (!obj) return;
+    g_origASOMHUDCtor(obj);
+
+    auto* base = reinterpret_cast<uint8_t*>(obj) + kNewSeatBubblesOffset;
+    memset(base, 0, static_cast<size_t>(kExpandedSeatCount) * kSeatBubbleStride);
+    for (int i = 0; i < kExpandedSeatCount; ++i) {
+        uint8_t* slot = base + static_cast<size_t>(i) * kSeatBubbleStride;
+        g_ftextDefaultCtor(slot + 0x00);
+        g_ftextDefaultCtor(slot + 0x38);
+        g_ftextDefaultCtor(slot + 0x50);
+        g_ftextDefaultCtor(slot + 0x60);
+    }
+}
+
+void* Hooked_ASOMHUD_ScalarDtor(void* self, uint32_t flags) {
+    if (self) {
+        auto* base = reinterpret_cast<uint8_t*>(self) + kNewSeatBubblesOffset;
+        constexpr size_t kFTextOffsets[4] = { 0x00, 0x38, 0x50, 0x60 };
+        for (int i = 0; i < kExpandedSeatCount; ++i) {
+            uint8_t* slot = base + static_cast<size_t>(i) * kSeatBubbleStride;
+            for (size_t off : kFTextOffsets) {
+                auto** ptrSlot = reinterpret_cast<void**>(slot + off);
+                void* textData = *ptrSlot;
+                if (textData) {
+                    *ptrSlot = nullptr;
+                    void** vtbl = *reinterpret_cast<void***>(textData);
+                    auto releaseFn = reinterpret_cast<void (*)(void*, void*)>(vtbl[2]);
+                    uint64_t dummy[4] = {};
+                    releaseFn(textData, dummy);
+                }
+            }
+        }
+    }
+    return g_origASOMHUDScalarDtor(self, flags);
+}
+
+bool ExpandHudSeatBubbles(const SectionRange& textSec, uint8_t* basePtr, int maxPlayers, int& appliedCount) {
+    // 1. Locate ASOMHUD::GetPrivateStaticClass registration (sizeof = 0x0EB0, InternalCtorThunk)
+    constexpr const char* kStaticClassPat =
+        "48 8D 05 ?? ?? ?? ?? 49 89 43 D0 48 8D 05 ?? ?? ?? ?? 49 89 43 C8 "
+        "49 C7 43 C0 00 00 00 00 C7 44 24 30 0C 00 00 10 C7 44 24 28 08 00 00 00 "
+        "C7 44 24 20 B0 0E 00 00 E8";
+    int hits = 0;
+    uint8_t* scMatch = FindUniquePattern(textSec, kStaticClassPat, &hits);
+    if (!scMatch) {
+        LogLine("[WARN] ExpandHudSeatBubbles: ASOMHUD::GetPrivateStaticClass not found (hits=%d); skipping bubble expansion.", hits);
+        return false;
+    }
+
+    uint8_t* sizeofAddr1 = scMatch + 50;
+    uint32_t origSz1 = 0;
+    memcpy(&origSz1, sizeofAddr1, sizeof(origSz1));
+    if (origSz1 != kOrigHudSize) {
+        LogLine("[WARN] ExpandHudSeatBubbles: unexpected sizeof1 0x%X; skipping.", origSz1);
+        return false;
+    }
+
+    int32_t thunkDisp = 0;
+    memcpy(&thunkDisp, scMatch + 3, sizeof(thunkDisp));
+    uint8_t* internalCtorThunk = scMatch + 7 + thunkDisp;
+
+    // Verify InternalCtorThunk: 48 8B 09 48 85 C9 0F 85 <rel32> C3
+    if (!(internalCtorThunk[0] == 0x48 && internalCtorThunk[1] == 0x8B && internalCtorThunk[2] == 0x09 &&
+          internalCtorThunk[3] == 0x48 && internalCtorThunk[4] == 0x85 && internalCtorThunk[5] == 0xC9 &&
+          internalCtorThunk[6] == 0x0F && internalCtorThunk[7] == 0x85)) {
+        LogLine("[WARN] ExpandHudSeatBubbles: unexpected InternalCtorThunk prologue; skipping.");
+        return false;
+    }
+
+    int32_t ctorRel = 0;
+    memcpy(&ctorRel, internalCtorThunk + 8, sizeof(ctorRel));
+    uint8_t* ctorAddr = internalCtorThunk + 12 + ctorRel;
+
+    // 2. Find ASOMHUD vtable write in ctor: 48 8D 05 ?? ?? ?? ?? 48 89 07
+    void** hudVtable = nullptr;
+    for (size_t i = 0; i + 10 <= 0x80; ++i) {
+        if (ctorAddr[i] == 0x48 && ctorAddr[i + 1] == 0x8D && ctorAddr[i + 2] == 0x05 &&
+            ctorAddr[i + 7] == 0x48 && ctorAddr[i + 8] == 0x89 && ctorAddr[i + 9] == 0x07) {
+            int32_t vtDisp = 0;
+            memcpy(&vtDisp, ctorAddr + i + 3, sizeof(vtDisp));
+            hudVtable = reinterpret_cast<void**>(ctorAddr + i + 7 + vtDisp);
+            break;
+        }
+    }
+    if (!hudVtable || !hudVtable[0]) {
+        LogLine("[WARN] ExpandHudSeatBubbles: could not locate ASOMHUD vtable; skipping.");
+        return false;
+    }
+
+    auto* scalarDtorAddr = reinterpret_cast<uint8_t*>(hudVtable[0]);
+    uint8_t* sizeofAddr2 = nullptr;
+    for (size_t i = 0; i + 5 <= 0x50; ++i) {
+        if (scalarDtorAddr[i] == 0xBA && scalarDtorAddr[i + 1] == 0xB0 &&
+            scalarDtorAddr[i + 2] == 0x0E && scalarDtorAddr[i + 3] == 0x00 &&
+            scalarDtorAddr[i + 4] == 0x00) {
+            sizeofAddr2 = scalarDtorAddr + i + 1;
+            break;
+        }
+    }
+    if (!sizeofAddr2) {
+        LogLine("[WARN] ExpandHudSeatBubbles: could not locate sizeof in ASOMHUD ScalarDtor; skipping.");
+        return false;
+    }
+
+    // 3. Locate FText::FText() call inside ASOMHUD::ctor right after lea rbx, [rdi + 0x998]
+    uint8_t* ftextCtorAddr = nullptr;
+    for (size_t i = 0x400; i + 7 <= 0x700; ++i) {
+        if (ctorAddr[i] == 0x48 && ctorAddr[i + 1] == 0x8D && ctorAddr[i + 2] == 0x9F &&
+            ctorAddr[i + 3] == 0x98 && ctorAddr[i + 4] == 0x09 &&
+            ctorAddr[i + 5] == 0x00 && ctorAddr[i + 6] == 0x00) {
+            for (size_t j = i + 7; j + 8 <= i + 0xE0; ++j) {
+                if (ctorAddr[j] == 0xE8 && ctorAddr[j + 5] == 0x0F &&
+                    ctorAddr[j + 6] == 0x10 && ctorAddr[j + 7] == 0x05) {
+                    int32_t ftRel = 0;
+                    memcpy(&ftRel, ctorAddr + j + 1, sizeof(ftRel));
+                    ftextCtorAddr = ctorAddr + j + 5 + ftRel;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    if (!ftextCtorAddr) {
+        LogLine("[WARN] ExpandHudSeatBubbles: could not locate FText::FText(); skipping.");
+        return false;
+    }
+
+    // 4. Find all 6 SeatBubbles loop/cap/reset AOBs atomically before patching anything
+    uint8_t* loop2Match = FindUniquePattern(textSec,
+        "8B 74 24 34 48 8B 45 D0 FF C6 89 74 24 34 83 FE 08 0F 8C ?? ?? FF FF", &hits);
+    uint8_t* loop3Match = FindUniquePattern(textSec,
+        "8B 44 24 34 FF C0 89 44 24 34 83 F8 08 0F 8C ?? ?? FF FF 48 8B 4D D0", &hits);
+    uint8_t* resetMatch = FindUniquePattern(textSec,
+        "E8 ?? ?? ?? ?? 49 8D 97 98 09 00 00 48 89 45 00 4C 8D 82 C0 03 00 00 49 3B D0 74 1E 48 83 C2 48", &hits);
+    uint8_t* projMatch = FindUniquePattern(textSec,
+        "49 63 86 60 03 00 00 85 C0 0F 88 ?? ?? 00 00 83 F8 08 0F 8D ?? ?? 00 00", &hits);
+    uint8_t* localCapMatch = FindUniquePattern(textSec,
+        "45 8B 91 60 03 00 00 45 85 D2 0F 88 ?? ?? 00 00 41 83 FA 08 0F 8D ?? ?? 00 00", &hits);
+    uint8_t* emoteCapMatch = FindUniquePattern(textSec,
+        "48 8B D9 48 8D BA 60 03 00 00 41 0F B6 F0 83 3F 07 0F 87 ?? 00 00 00", &hits);
+
+    if (!loop2Match || !loop3Match || !resetMatch || !projMatch || !localCapMatch || !emoteCapMatch) {
+        LogLine("[WARN] ExpandHudSeatBubbles: missing AOB (l2=%d l3=%d rst=%d prj=%d loc=%d emo=%d); skipping.",
+                loop2Match ? 1 : 0, loop3Match ? 1 : 0, resetMatch ? 1 : 0,
+                projMatch ? 1 : 0, localCapMatch ? 1 : 0, emoteCapMatch ? 1 : 0);
+        return false;
+    }
+
+    // 5. Collect all SeatBubbles disp32 sites (imul r64, r64, 0x78 followed within 115 bytes by disp32 in [0x998..0xA0F])
+    uint8_t* textEnd = textSec.start + textSec.size;
+    uint8_t* scanStart = (ctorAddr > textSec.start + 0x4000) ? (ctorAddr - 0x4000) : textSec.start;
+    uint8_t* scanEnd = (ctorAddr + 0x80000 < textEnd) ? (ctorAddr + 0x80000) : textEnd;
+    uint8_t* resetBaseAddr = resetMatch + 8;
+
+    uint8_t* dispSites[96];
+    int dispCount = 0;
+
+    for (uint8_t* p = scanStart; p + 4 <= scanEnd; ) {
+        if ((p[0] == 0x48 || p[0] == 0x49 || p[0] == 0x4C || p[0] == 0x4D) &&
+            p[1] == 0x6B && (p[2] & 0xC0) == 0xC0 && p[3] == 0x78) {
+            uint8_t* q = p + 4;
+            uint8_t* qLimit = (p + 4 + 115 < scanEnd - 4) ? (p + 4 + 115) : (scanEnd - 4);
+            while (q <= qLimit) {
+                if (q[0] == 0xCC && q[1] == 0xCC) {
+                    break;
+                }
+                uint32_t val = 0;
+                memcpy(&val, q, sizeof(val));
+                if (val >= kOrigSeatBubblesOffset && val <= kOrigSeatBubblesOffset + kSeatBubbleStride - 1) {
+                    uint8_t prev = *(q - 1);
+                    if (prev != 0xE8 && prev != 0xE9 && q != resetBaseAddr) {
+                        bool dup = false;
+                        for (int k = 0; k < dispCount; ++k) {
+                            if (dispSites[k] == q) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup && dispCount < 96) {
+                            dispSites[dispCount++] = q;
+                        }
+                        q += 4;
+                        continue;
+                    }
+                }
+                ++q;
+            }
+            p += 4;
+        } else {
+            ++p;
+        }
+    }
+
+    if (dispCount < 30 || dispCount > 64) {
+        LogLine("[WARN] ExpandHudSeatBubbles: unexpected disp32 site count=%d (expected ~36); skipping.", dispCount);
+        return false;
+    }
+
+    // 6. All prerequisites verified! Commit atomically.
+    g_origASOMHUDCtor = reinterpret_cast<ASOMHUDCtorFn>(ctorAddr);
+    g_origASOMHUDScalarDtor = reinterpret_cast<ASOMHUDScalarDtorFn>(scalarDtorAddr);
+    g_ftextDefaultCtor = reinterpret_cast<FTextDefaultCtorFn>(ftextCtorAddr);
+
+    uint32_t newHudSize = kNewHudSize;
+    uint32_t newBaseOff = kNewSeatBubblesOffset;
+    uint32_t newSpanBytes = static_cast<uint32_t>(kExpandedSeatCount) * kSeatBubbleStride;
+    uint8_t maxP8 = static_cast<uint8_t>(maxPlayers);
+    uint8_t maxP8Minus1 = static_cast<uint8_t>(maxPlayers - 1);
+
+    uint8_t jmpStub[12] = { 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0 };
+    uint64_t hookCtorPtr = reinterpret_cast<uint64_t>(&Hooked_ASOMHUD_InternalCtor);
+    memcpy(jmpStub + 2, &hookCtorPtr, sizeof(hookCtorPtr));
+
+    void* hookDtorPtr = reinterpret_cast<void*>(&Hooked_ASOMHUD_ScalarDtor);
+
+    bool ok = true;
+    ok &= WriteProtectedBytes(sizeofAddr1, &newHudSize, sizeof(newHudSize));
+    ok &= WriteProtectedBytes(sizeofAddr2, &newHudSize, sizeof(newHudSize));
+    ok &= WriteProtectedBytes(internalCtorThunk, jmpStub, sizeof(jmpStub));
+    ok &= WriteProtectedBytes(&hudVtable[0], &hookDtorPtr, sizeof(hookDtorPtr));
+
+    for (int k = 0; k < dispCount; ++k) {
+        uint32_t oldDisp = 0;
+        memcpy(&oldDisp, dispSites[k], sizeof(oldDisp));
+        uint32_t newDisp = oldDisp + kSeatBubblesDelta;
+        ok &= WriteProtectedBytes(dispSites[k], &newDisp, sizeof(newDisp));
+    }
+
+    ok &= WriteProtectedBytes(resetMatch + 8, &newBaseOff, sizeof(newBaseOff));
+    ok &= WriteProtectedBytes(resetMatch + 19, &newSpanBytes, sizeof(newSpanBytes));
+    ok &= WriteProtectedBytes(loop2Match + 16, &maxP8, 1);
+    ok &= WriteProtectedBytes(loop3Match + 12, &maxP8, 1);
+    ok &= WriteProtectedBytes(projMatch + 17, &maxP8, 1);
+    ok &= WriteProtectedBytes(localCapMatch + 19, &maxP8, 1);
+    ok &= WriteProtectedBytes(emoteCapMatch + 16, &maxP8Minus1, 1);
+
+    LogLine("[%s] ASOMHUD::SeatBubbles[8 -> %d] expanded: sizeof 0x%X->0x%X, base 0x%X->0x%X, %d disp32 sites relocated, ctor@RVA 0x%llX, dtor@RVA 0x%llX, FText@RVA 0x%llX",
+            ok ? "OK" : "FAIL",
+            kExpandedSeatCount,
+            kOrigHudSize, kNewHudSize,
+            kOrigSeatBubblesOffset, kNewSeatBubblesOffset,
+            dispCount,
+            static_cast<unsigned long long>(ctorAddr - basePtr),
+            static_cast<unsigned long long>(scalarDtorAddr - basePtr),
+            static_cast<unsigned long long>(ftextCtorAddr - basePtr));
+
+    if (ok) {
+        appliedCount += 1;
+    }
+    return ok;
+}
 
 void ApplySeatSpacingScaleIfConfigured(uint8_t* setNumSeatsMatch, float scale) {
     if (fabsf(scale - 1.0f) < 0.001f || !setNumSeatsMatch) {
@@ -458,8 +735,8 @@ void ApplyPatches(HMODULE selfModule) {
     uint8_t* setNumSeatsMatch = nullptr;
 
     for (const auto& spec : kPatches) {
-        if (spec.kind == PatchKind::JeToJmp && (!cfg.bypassEngineCap || cfg.maxPlayers <= 16)) {
-            LogLine("[SKIP] %s (not needed for MaxPlayers=%d)", spec.name, cfg.maxPlayers);
+        if (spec.kind == PatchKind::JeToJmp && !cfg.bypassEngineCap) {
+            LogLine("[SKIP] %s (BypassEngineCap=0)", spec.name);
             ++skippedCount;
             continue;
         }
@@ -524,6 +801,9 @@ void ApplyPatches(HMODULE selfModule) {
     }
 
     ApplySeatSpacingScaleIfConfigured(setNumSeatsMatch, cfg.seatSpacingScale);
+    if (cfg.maxPlayers > kMinPlayers) {
+        ExpandHudSeatBubbles(textSec, basePtr, cfg.maxPlayers, appliedCount);
+    }
 
     LogLine("Summary: %d applied, %d skipped, %d failed.", appliedCount, skippedCount, failedCount);
     LogLine("============================================================");
